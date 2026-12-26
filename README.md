@@ -1,30 +1,18 @@
 # Agent Models · Agent 模型管理
 
-Batch edit saved settings for selected profiles. The panel automatically discovers each profile’s provider and model inventory. Choose a provider first, then a model from its list. No separate loading step.
+Open **Agent Models** from the sidebar or command palette while any agent is focused. Keep Agent Models enabled on the default agent. Enable the unified plugin in Capabilities → Plugins. Version 1.3.0 needs both the Desktop and dashboard files and a compatible Hermes backend.
 
-![Agent Models panel with isolated test profiles](panel.png)
+- Check only the agents you intend to edit. Provider and model choices come from the main agent. Leave the model blank to change reasoning alone.
+- Applying a provider and model also repairs missing API keys for matching routes, when changing a member’s model or provider. Different existing credentials or conflicting endpoints are not overwritten. Named providers should use a `key_env` reference. OAuth sessions are not copied.
+- Reasoning shows the agent default. New chats use the saved default. The execution log below Apply is local to the panel.
+- Changes are not transactional. A failed model change can leave a provider definition or key in place. Refresh and check partial results before retrying.
 
-## Install · 安装
+## Data flow
 
-Hermes Desktop 1.1.1 or newer. Review the source before installing from GitHub.
-
-```sh
-hermes plugins install wendell21-z/hermes-agent-models --enable
-```
-
-Turn on **Agent Models** in Capabilities → Plugins if needed. Search for **Agent Models** or **Agent 模型管理** in the command palette (⌘K on macOS). If migrating from a standalone desktop copy, move it outside `desktop-plugins` first. Switch the panel between English and Chinese using its language button.
-
-- **Batch edit** initially selects everyone. Uncheck any agents you want to leave alone. The menus show the union of profile inventories, including providers with no models. Counts show availability among selected profiles. For partial coverage, review unavailable profiles and explicitly narrow the selection. Same-name custom providers with different IDs also get a grouped choice when unambiguous: check the displayed profile-to-ID mapping before applying. A shared label does not guarantee a shared endpoint. Changing the selection resets both menus; changing the provider clears the model.
-- Choose a model before applying a provider change. Leave both menus unchanged to edit reasoning alone. Inventory discovery does not prove that credentials are valid or sufficient.
-- Defaults apply to new chats, not session overrides. Effective reasoning defaults may become explicit. Each agent needs its own provider access and compatible model. Custom endpoints, credentials, fallback chains and per-model overrides are not copied. Matching IDs need not point to identical endpoints.
-- The panel rechecks settings before writing, skips matches and reads back the results. Changes are **not transactional**: if an operation fails, refresh and check partial updates. There is no automatic undo. Record your prior settings before large changes.
-
-## Disclosure
-
-Desktop-only SDK plugin. On open and refresh it reads the connected machine’s profile roster, install ID and reasoning settings (`profiles.list`, `profiles.describe` for missing model fields, `config.get`). The panel automatically requests each profile’s model inventory (`model.options`); Hermes may query providers. User-initiated writes use `profiles.configure` and `config.set` on the connected gateway. Hermes may validate provider access. If Desktop refuses a sessionless reasoning write with `invalid_params`, the panel uses `cli.exec` with fixed Hermes argv (not a shell) to verify `-p PROFILE config path` against the roster, then `-p PROFILE config set agent.reasoning_effort LEVEL --force` for an allowlisted effort. The flag permits the unregistered key on Hermes 1.1.1. No fallback for persistent reasoning or permission refusals. No direct third-party requests, credential file access, shell commands, telemetry, background jobs, local snapshots, Python dependencies or registered agent tools. The screenshot shows the React panel in a browser test harness using isolated Hermes gateway profiles, not a user's machine.
+The UI uses host.requestProfile to route roster and model operations through default on the active connection. The authenticated Hermes Desktop bridge posts only to /api/plugins/agent-models/settings on default because ctx.rest follows the focused agent. The backend checks authorization for writes and validates the target profile path. When applying a model it can copy that provider’s missing API key from the main `.env` into each selected agent’s `.env`. Only status and reasoning data return to the panel. Hermes may contact providers when discovering or validating models. No telemetry. The local backend depends on version-specific Hermes APIs.
 
 ## 中文说明
 
-安装后在「功能 → 插件」中启用 Agent Models，按 ⌘K 搜索「Agent 模型管理」。点击 **中文** 可切换语言。打开面板自动识别每个 Agent 的服务商和模型。默认全选，可按需勾选。先选择 Provider，再选择该服务商下的 Model；显示各 Agent 的服务商及可用数量，部分可用时可点击「仅勾选可用项」。同名不同 ID 的自定义服务商可选择组合项，提交前请核对各自连接。若桌面端拒绝无会话的推理设置，插件会先核对配置路径，再调用 Hermes 内置配置命令写入该等级。更换服务商后需重选模型。前两项保持不变可单独调整推理等级。仅影响新会话，不复制密钥或自定义服务地址。写入不是原子操作，失败后请刷新核对；修改前请自行记录旧值。
+在主 Agent 启用插件后，可从同一连接的任意 Agent 打开。勾选目标，选择服务商和模型后点击 Apply。切换成员模型时可补齐缺失的 API Key，不覆盖已有的不同密钥。只调整推理等级时不用选模型。保存的是新对话默认值。底部日志框显示逐项结果。操作失败时可能已写入部分配置，请刷新核对。
 
 MIT · See LICENSE.

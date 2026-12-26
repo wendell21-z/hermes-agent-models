@@ -1,0 +1,1 @@
+{"name":"agent-models","label":"Agent Models","version":"1.3.0","description":"Profile settings and selected provider key synchronization","icon":"Puzzle","tab":{"path":"/agent-models","hidden":true},"entry":"dist/index.js","api":"plugin_api.py"}

@@ -1,0 +1,14 @@
+name: agent-models
+label: Agent Models
+kind: standalone
+version: "1.0.0"
+author: wendell21-z
+license: MIT
+homepage: https://github.com/wendell21-z/hermes-agent-models
+description: Sync saved provider, model and reasoning defaults from the default agent or edit selected agents in Hermes Desktop.
+requires_hermes: ">=1.1.1"
+provides_tools: []
+provides_hooks: []
+provides_middleware: []
+requires_env: []
+capabilities: []

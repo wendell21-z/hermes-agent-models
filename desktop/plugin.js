@@ -35,9 +35,7 @@ async function apply(rpc, snapshot, names, patch, t = (en) => en) {
   if (
     !snapshot.id ||
     fresh.id !== snapshot.id ||
-    [...names, ...(patch.name ? [patch.name] : [])].some(
-      (n) => !same(find(snapshot, n), find(fresh, n)),
-    )
+    names.some((n) => !same(find(snapshot, n), find(fresh, n)))
   )
     throw Error(
       t(
@@ -139,18 +137,76 @@ function Panel() {
   const [zh, setZh] = React.useState(() => /^zh/i.test(navigator.language));
   const t = (en, cn) => (zh ? cn : en);
   const [snap, setSnap] = React.useState(null),
-    [picked, setPicked] = React.useState([]),
+    [picked, updatePicked] = React.useState([]),
     [busy, setBusy] = React.useState(false),
     [msg, setMsg] = React.useState(""),
-    [catalog, setCatalog] = React.useState([]),
+    [catalog, setCatalog] = React.useState(new Map()),
     [provider, P] = React.useState(""),
     [model, M] = React.useState(""),
     [effort, E] = React.useState("");
   const lock = React.useRef(false),
     rows = snap?.rows || [],
-    main = rows.find((r) => r.name === "default"),
-    team = rows.filter((r) => r !== main),
-    diff = team.filter((r) => !same(r, main)).length;
+    team = rows.filter((r) => r.name !== "default");
+  function setPicked(names) {
+    updatePicked(names);
+    P("");
+    M("");
+    setMsg("");
+  }
+  const [revision, bump] = React.useReducer((n) => n + 1, 0);
+  React.useEffect(() => {
+    if (!snap || !revision) return;
+    let disposed = false;
+    async function discover() {
+      for (const { name } of snap.rows) {
+        if (disposed) return;
+        let options;
+        try {
+          const { providers } = await rpc("model.options", {
+            profile: name,
+            explicit_only: false,
+          });
+          options = new Map();
+          for (const row of providers) {
+            if (!row.slug || row.authenticated === false) continue;
+            const disabled = new Set(
+              Array.isArray(row.unavailable_models)
+                ? row.unavailable_models
+                : [],
+            );
+            const ids = new Set(
+              (row.models || []).filter(
+                (id) => typeof id === "string" && id && !disabled.has(id),
+              ),
+            );
+            if (ids.size) options.set(row.slug, ids);
+          }
+        } catch {
+          options = null;
+        }
+        if (!disposed) setCatalog((prev) => new Map(prev).set(name, options));
+      }
+    }
+    discover();
+    return () => {
+      disposed = true;
+    };
+  }, [revision]);
+  const waiting = picked.filter((n) => !catalog.has(n)),
+    failed = picked.filter((n) => catalog.get(n) === null);
+  const common = React.useMemo(() => {
+    const sets = picked.map((n) => catalog.get(n));
+    const result = new Map();
+    if (!sets.length || sets.some((x) => !x)) return result;
+    for (const [slug, models] of sets[0]) {
+      const ids = [...models].filter((id) =>
+        sets.every((s) => s.get(slug)?.has(id)),
+      );
+      if (ids.length) result.set(slug, ids);
+    }
+    return result;
+  }, [picked, catalog]);
+  const models = common.get(provider) || [];
   async function run(fn) {
     if (lock.current) return;
     lock.current = true;
@@ -175,8 +231,13 @@ function Panel() {
     return run(async () => {
       const s = await load(rpc);
       setSnap(s);
-      setPicked(s.rows.map((r) => r.name));
-      setCatalog([]);
+      bump();
+      updatePicked((previous) =>
+        snap
+          ? previous.filter((n) => s.rows.some((r) => r.name === n))
+          : s.rows.map((r) => r.name),
+      );
+      setCatalog(new Map());
       P("");
       M("");
       E("");
@@ -217,25 +278,30 @@ function Panel() {
       },
       title,
     );
-  const list = (id, label, value, change, options) =>
+  const dropdown = (
+    id,
+    label,
+    value,
+    onChange,
+    options,
+    empty,
+    disabled = false,
+  ) =>
     h(
       "label",
-      { style: { display: "grid", gap: 6, flex: "1 1 160px" } },
+      { style: { display: "grid", gap: 7, flex: "1 1 180px", minWidth: 0 } },
       h("span", { style: muted }, label),
-      h("input", {
-        list: id,
-        placeholder: t("Keep current", "保持不变"),
-        style: control,
-        value,
-        disabled: busy,
-        onChange: (e) => change(e.target.value),
-      }),
       h(
-        "datalist",
-        { id },
-        ...[...new Set(options.filter(Boolean))].map((v) =>
-          h("option", { key: v, value: v }),
-        ),
+        "select",
+        {
+          id,
+          value,
+          onChange: (e) => onChange(e.target.value),
+          disabled: busy || disabled,
+          style: { ...control, width: "100%", opacity: disabled ? 0.55 : 1 },
+        },
+        h("option", { value: "" }, empty),
+        ...options.map((v) => h("option", { value: v, key: v }, v)),
       ),
     );
   const names = rows.map((r) => r.name),
@@ -283,58 +349,6 @@ function Panel() {
           "管理已保存的默认值，不读取当前聊天的临时选择。新会话生效；不复制密钥或自定义地址。",
         ),
       ),
-      main &&
-        h(
-          "section",
-          {
-            style: {
-              ...box,
-              background:
-                "color-mix(in srgb, var(--ui-accent) 5%, transparent)",
-            },
-          },
-          h(
-            "div",
-            { style: muted },
-            t(
-              `Default agent · ${diff} members differ`,
-              `主 Agent · default　/　${diff} 个成员与主配置不同`,
-            ),
-          ),
-          h(
-            "div",
-            {
-              style: {
-                fontSize: 18,
-                fontWeight: 600,
-                margin: "8px 0 14px",
-                overflowWrap: "anywhere",
-              },
-            },
-            [main.provider, main.model, main.effort].join("   /   "),
-          ),
-          btn(
-            t(
-              `Sync all ${team.length} members`,
-              `一键同步到全部 ${team.length} 个成员`,
-            ),
-            () =>
-              save(
-                team.map((r) => r.name),
-                main,
-              ),
-            !diff,
-            true,
-          ),
-          h(
-            "div",
-            { style: { ...muted, marginTop: 8 } },
-            t(
-              "This updates every member, regardless of the selection below.",
-              "同步全部成员，不受下方勾选影响。",
-            ),
-          ),
-        ),
       h(
         "div",
         {
@@ -429,79 +443,81 @@ function Panel() {
           h(
             "div",
             { style: flex },
-            list(
+            dropdown(
               "am-provider",
               "Provider",
               provider,
               (v) => {
                 P(v);
                 M("");
+                setMsg("");
               },
-              [...rows.map((r) => r.provider), ...catalog.map((r) => r.slug)],
+              [...common.keys()],
+              waiting.length
+                ? t("Detecting…", "自动识别中…")
+                : t("Keep current", "保持不变"),
+              !common.size,
             ),
-            list("am-model", "Model", model, M, [
-              ...rows
-                .filter((r) => !provider || r.provider === provider)
-                .map((r) => r.model),
-              ...catalog
-                .filter((r) => !provider || r.slug === provider)
-                .flatMap((r) => r.models || [])
-                .filter((x) => typeof x === "string"),
-            ]),
-            h(
-              "label",
-              { style: { display: "grid", gap: 6, flex: "1 1 120px" } },
-              h("span", { style: muted }, t("Reasoning", "推理等级")),
-              h(
-                "select",
-                {
-                  value: effort,
-                  style: control,
-                  disabled: busy,
-                  onChange: (e) => E(e.target.value),
-                },
-                h("option", { value: "" }, t("Keep current", "保持不变")),
-                ...levels.map((v) => h("option", { key: v, value: v }, v)),
-              ),
+            dropdown(
+              "am-model",
+              "Model",
+              model,
+              (v) => {
+                M(v);
+                setMsg("");
+              },
+              models,
+              provider
+                ? t("Select a model", "请选择模型")
+                : t("Select provider first", "请先选择服务商"),
+              !provider,
+            ),
+            dropdown(
+              "am-effort",
+              t("Reasoning", "推理等级"),
+              effort,
+              (v) => {
+                E(v);
+                setMsg("");
+              },
+              levels,
+              t("Keep current", "保持不变"),
+              !picked.length,
             ),
           ),
           h(
             "p",
-            { style: { ...muted, margin: "12px 0" } },
-            t(
-              "Enter IDs or load options from the default agent. Changing provider requires a model. Access and reasoning support vary by agent and model.",
-              "可直接输入，或加载主 Agent 的模型列表。切换服务商时请同时填写模型。可用性和推理等级取决于各自的授权与模型。",
-            ),
+            { style: { ...muted, margin: "16px 0" } },
+            !picked.length
+              ? t("Select at least one agent.", "请先选择 Agent。")
+              : failed.length
+                ? t("Inventory unavailable: ", "未能获取模型列表：") +
+                  failed.join(", ")
+                : waiting.length
+                  ? t(
+                      `Detecting options · ${picked.length - waiting.length}/${picked.length}`,
+                      `正在自动识别模型 · ${picked.length - waiting.length}/${picked.length}`,
+                    )
+                  : !common.size
+                    ? t(
+                        "No common models. Select fewer agents or change reasoning only.",
+                        "暂无共同模型，请减少勾选的 Agent，或仅修改推理等级。",
+                      )
+                    : t(
+                        "Only providers and models listed for every selected agent are shown. Leave both unchanged to edit reasoning alone.",
+                        "仅显示所选 Agent 共有的服务商及模型。保持前两项不变可单独调整推理等级。",
+                      ),
           ),
-          h(
-            "div",
-            { style: flex },
-            btn(t("Load options", "加载可选模型"), () =>
-              run(async () => {
-                const c = await rpc("model.options", {
-                  profile: main?.name || names[0],
-                  explicit_only: true,
-                });
-                setCatalog(c.providers);
-                setMsg(
-                  t(
-                    `Loaded ${c.providers.length} providers. Open an input for suggestions.`,
-                    `已加载 ${c.providers.length} 个服务商，点击输入框查看候选。`,
-                  ),
-                );
-              }),
+          btn(
+            t(
+              `Apply to ${picked.length} agents`,
+              `应用到所选 ${picked.length} 个 Agent`,
             ),
-            btn(
-              t(
-                `Apply to ${picked.length} agents`,
-                `应用到所选 ${picked.length} 个 Agent`,
-              ),
-              () => save(picked, patch),
-              !picked.length ||
-                !Object.keys(patch).length ||
-                (!!patch.provider && !patch.model),
-              true,
-            ),
+            () => save(picked, patch),
+            !picked.length ||
+              (!provider && !effort) ||
+              (!!provider && !models.includes(model)),
+            true,
           ),
         ),
     ),
@@ -510,7 +526,7 @@ function Panel() {
 export default {
   id: "agent-models",
   name: "Agent Models",
-  description: "Sync provider, model and reasoning across agents",
+  description: "Batch edit provider, model and reasoning for selected agents",
   register(ctx) {
     const path = "/agent-models",
       label = /^zh/i.test(navigator.language)
@@ -534,7 +550,7 @@ export default {
             "Agent Models",
             "model",
             "provider",
-            "同步",
+            "批量",
             "推理",
           ],
           run: () => host.navigate(path),

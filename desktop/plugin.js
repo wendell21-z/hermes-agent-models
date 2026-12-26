@@ -12,6 +12,7 @@ const levels = [
 const same = (a, b) =>
   a &&
   b &&
+  a.path === b.path &&
   a.model === b.model &&
   a.provider === b.provider &&
   a.effort === b.effort;
@@ -20,16 +21,31 @@ async function load(rpc) {
     include_sessions: false,
   });
   const rows = [];
-  for (const { name, provider, model } of profiles) {
+  for (const { name, path, ...row } of profiles) {
+    // Desktop discovery intentionally leaves sibling model fields blank.
+    let { provider, model } = row;
+    if (!provider || !model) {
+      const detail = await rpc("profiles.describe", { name });
+      if (detail.name !== name) throw Error("Profile mismatch: " + name);
+      provider = detail.model.provider;
+      model = detail.model.default;
+    }
     const { value: effort } = await rpc("config.get", {
       profile: name,
       key: "reasoning",
     });
-    rows.push({ name, provider, model, effort });
+    rows.push({ name, path, provider, model, effort });
   }
   return { rows, id };
 }
-async function apply(rpc, snapshot, names, patch, t = (en) => en) {
+async function apply(
+  rpc,
+  snapshot,
+  names,
+  patch,
+  t = (en) => en,
+  routes = new Map(),
+) {
   const fresh = await load(rpc),
     find = (s, n) => s.rows.find((r) => r.name === n);
   if (
@@ -43,12 +59,14 @@ async function apply(rpc, snapshot, names, patch, t = (en) => en) {
         "设备或配置已变化，请刷新后重试",
       ),
     );
+  const desired = (n) =>
+    routes.has(n) ? { ...patch, provider: routes.get(n) } : patch;
   const errors = [];
   let changed = 0,
     skipped = 0;
   for (const name of names) {
     const old = find(fresh, name),
-      next = { ...old, ...patch, name };
+      next = { ...old, ...desired(name), name };
     if (same(old, next)) {
       skipped++;
       continue;
@@ -86,12 +104,48 @@ async function apply(rpc, snapshot, names, patch, t = (en) => en) {
       if (next.effort !== old.effort) {
         if (!levels.includes(next.effort))
           throw Error(t("Unsupported reasoning level", "不支持的推理等级"));
-        await rpc("config.set", {
-          profile: name,
-          key: "reasoning",
-          value: next.effort,
-          scope: "global",
-        });
+        try {
+          await rpc("config.set", {
+            profile: name,
+            key: "reasoning",
+            value: next.effort,
+            scope: "global",
+          });
+        } catch (error) {
+          // Canonical Desktop rejects sessionless reasoning commands. Never use a chat's session.
+          if (
+            !/\binvalid_params\b/.test(String(error?.message)) ||
+            next.effort === "persistent"
+          )
+            throw error;
+          if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(name) || !old.path)
+            throw Error("Invalid profile");
+          const target = await rpc("cli.exec", {
+            argv: ["-p", name, "config", "path"],
+          });
+          const normalize = (p) =>
+            p.trim().replaceAll("\\", "/").replace(/\/$/, "");
+          if (
+            target.blocked ||
+            target.code !== 0 ||
+            normalize(target.output.split("\n")[0]) !==
+              normalize(old.path) + "/config.yaml"
+          )
+            throw Error(t("Cannot verify profile path", "无法确认配置目标"));
+          const saved = await rpc("cli.exec", {
+            argv: [
+              "-p",
+              name,
+              "config",
+              "set",
+              "agent.reasoning_effort",
+              next.effort,
+              "--force",
+            ],
+          });
+          if (saved.blocked || saved.code !== 0)
+            throw Error(t("Reasoning not saved", "推理等级未保存"));
+        }
       }
       changed++;
     } catch (e) {
@@ -101,7 +155,7 @@ async function apply(rpc, snapshot, names, patch, t = (en) => en) {
   const after = await load(rpc);
   for (const name of names)
     if (
-      !same(find(after, name), { ...find(fresh, name), ...patch }) &&
+      !same(find(after, name), { ...find(fresh, name), ...desired(name) }) &&
       !errors.some((e) => e.startsWith(name + " · "))
     ) {
       changed--;
@@ -168,7 +222,7 @@ function Panel() {
           });
           options = new Map();
           for (const row of providers) {
-            if (!row.slug || row.authenticated === false) continue;
+            if (!row.slug) continue;
             const disabled = new Set(
               Array.isArray(row.unavailable_models)
                 ? row.unavailable_models
@@ -179,7 +233,10 @@ function Panel() {
                 (id) => typeof id === "string" && id && !disabled.has(id),
               ),
             );
-            if (ids.size) options.set(row.slug, ids);
+            options.set(row.slug, {
+              ids: row.authenticated === false ? new Set() : ids,
+              label: row.is_user_defined && row.name ? row.name : null,
+            });
           }
         } catch {
           options = null;
@@ -194,19 +251,63 @@ function Panel() {
   }, [revision]);
   const waiting = picked.filter((n) => !catalog.has(n)),
     failed = picked.filter((n) => catalog.get(n) === null);
-  const common = React.useMemo(() => {
-    const sets = picked.map((n) => catalog.get(n));
-    const result = new Map();
-    if (!sets.length || sets.some((x) => !x)) return result;
-    for (const [slug, models] of sets[0]) {
-      const ids = [...models].filter((id) =>
-        sets.every((s) => s.get(slug)?.has(id)),
-      );
-      if (ids.length) result.set(slug, ids);
+  // Keep provider names visible even if only one profile has that connection.
+  const { inventory, groups, labels } = React.useMemo(() => {
+    const inventory = new Map(),
+      groups = new Map(),
+      labels = new Map(),
+      byName = new Map();
+    for (const [agent, list] of catalog) {
+      if (!list) continue;
+      for (const [slug, { ids, label }] of list) {
+        if (!inventory.has(slug)) inventory.set(slug, new Set());
+        for (const id of ids) inventory.get(slug).add(id);
+        if (!label) continue;
+        labels.set(slug, label + " · " + slug);
+        if (!byName.has(label)) byName.set(label, new Map());
+        const aliases = byName.get(label);
+        aliases.set(agent, aliases.has(agent) ? null : slug);
+      }
     }
-    return result;
-  }, [picked, catalog]);
-  const models = common.get(provider) || [];
+    // Offer an explicit grouped choice, never infer a shared endpoint or transfer credentials.
+    for (const [label, aliases] of byName) {
+      const key = "group:" + label;
+      if (
+        inventory.has(key) ||
+        [...aliases.values()].includes(null) ||
+        new Set(aliases.values()).size < 2
+      )
+        continue;
+      const ids = new Set();
+      for (const [n, slug] of aliases)
+        for (const id of catalog.get(n).get(slug).ids) ids.add(id);
+      groups.set(key, aliases);
+      inventory.set(key, ids);
+      labels.set(
+        key,
+        label + " · " + [...new Set(aliases.values())].join(" / "),
+      );
+    }
+    return { inventory, groups, labels };
+  }, [catalog]);
+  const models = [...(inventory.get(provider) || [])];
+  const supports = (n, p, m) => {
+    const slug = groups.has(p) ? groups.get(p).get(n) : p;
+    const ids = catalog.get(n)?.get(slug)?.ids;
+    return m ? !!ids?.has(m) : !!ids?.size;
+  };
+  const eligible = picked.filter((n) => supports(n, provider, model));
+  const missing = picked.filter((n) => !supports(n, provider, model));
+  function optionLabel(id, v) {
+    if (id === "am-effort" || !picked.length || waiting.length) return v;
+    const count = picked.filter((n) =>
+      id === "am-provider" ? supports(n, v) : supports(n, provider, v),
+    ).length;
+    const title = id === "am-provider" ? labels.get(v) || v : v;
+    return count === picked.length
+      ? title
+      : `${title}  (${count}/${picked.length})`;
+  }
   async function run(fn) {
     if (lock.current) return;
     lock.current = true;
@@ -248,7 +349,14 @@ function Panel() {
   }, []);
   function save(names, values) {
     return run(async () => {
-      const r = await apply(rpc, snap, names, values, t);
+      const r = await apply(
+        rpc,
+        snap,
+        names,
+        values,
+        t,
+        groups.get(values.provider),
+      );
       setSnap(r.after);
       setMsg(
         [
@@ -301,7 +409,9 @@ function Panel() {
           style: { ...control, width: "100%", opacity: disabled ? 0.55 : 1 },
         },
         h("option", { value: "" }, empty),
-        ...options.map((v) => h("option", { value: v, key: v }, v)),
+        ...options.map((v) =>
+          h("option", { value: v, key: v }, optionLabel(id, v)),
+        ),
       ),
     );
   const names = rows.map((r) => r.name),
@@ -452,11 +562,11 @@ function Panel() {
                 M("");
                 setMsg("");
               },
-              [...common.keys()],
+              [...inventory.keys()],
               waiting.length
                 ? t("Detecting…", "自动识别中…")
                 : t("Keep current", "保持不变"),
-              !common.size,
+              !inventory.size,
             ),
             dropdown(
               "am-model",
@@ -490,24 +600,48 @@ function Panel() {
             { style: { ...muted, margin: "16px 0" } },
             !picked.length
               ? t("Select at least one agent.", "请先选择 Agent。")
-              : failed.length
-                ? t("Inventory unavailable: ", "未能获取模型列表：") +
-                  failed.join(", ")
-                : waiting.length
-                  ? t(
-                      `Detecting options · ${picked.length - waiting.length}/${picked.length}`,
-                      `正在自动识别模型 · ${picked.length - waiting.length}/${picked.length}`,
-                    )
-                  : !common.size
-                    ? t(
-                        "No common models. Select fewer agents or change reasoning only.",
-                        "暂无共同模型，请减少勾选的 Agent，或仅修改推理等级。",
-                      )
+              : waiting.length
+                ? t(
+                    `Detecting options · ${picked.length - waiting.length}/${picked.length}`,
+                    `正在自动识别模型 · ${picked.length - waiting.length}/${picked.length}`,
+                  )
+                : provider && missing.length
+                  ? t("Not available for: ", "以下 Agent 无可用连接或模型：") +
+                    missing.join(", ")
+                  : failed.length
+                    ? t("Inventory unavailable: ", "未能获取模型列表：") +
+                      failed.join(", ")
                     : t(
-                        "Only providers and models listed for every selected agent are shown. Leave both unchanged to edit reasoning alone.",
-                        "仅显示所选 Agent 共有的服务商及模型。保持前两项不变可单独调整推理等级。",
+                        "Counts show availability among selected agents. Keep both menus unchanged for reasoning only.",
+                        "括号表示可用数 / 已选数。前两项保持不变可单独修改推理等级。",
                       ),
           ),
+          provider &&
+            !waiting.length &&
+            eligible.length > 0 &&
+            missing.length > 0 &&
+            btn(
+              t(
+                `Select only compatible (${eligible.length})`,
+                `仅勾选可用项（${eligible.length}）`,
+              ),
+              () => {
+                updatePicked(eligible);
+                setMsg("");
+              },
+            ),
+          groups.has(provider) &&
+            h(
+              "p",
+              { style: muted },
+              t(
+                "Same display name, separate connections. Verify routes: ",
+                "同名服务商，按各自连接写入，请核对：",
+              ),
+              eligible
+                .map((n) => n + " → " + groups.get(provider).get(n))
+                .join(" · "),
+            ),
           btn(
             t(
               `Apply to ${picked.length} agents`,
@@ -516,7 +650,10 @@ function Panel() {
             () => save(picked, patch),
             !picked.length ||
               (!provider && !effort) ||
-              (!!provider && !models.includes(model)),
+              (!!provider &&
+                (waiting.length > 0 ||
+                  !!missing.length ||
+                  !models.includes(model))),
             true,
           ),
         ),

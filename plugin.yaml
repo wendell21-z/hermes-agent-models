@@ -1,7 +1,7 @@
 name: agent-models
 label: Agent Models
 kind: standalone
-version: "1.1.0"
+version: "1.2.0"
 author: wendell21-z
 license: MIT
 homepage: https://github.com/wendell21-z/hermes-agent-models
